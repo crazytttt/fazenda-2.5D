@@ -105,7 +105,8 @@
       color: #3b230e;
       cursor: pointer;
       box-shadow: 0 4px 6px rgba(59, 35, 14, 0.18);
-      transition: transform 0.08s;
+      transition: transform 0.06s;
+      touch-action: manipulation;
     }
     #fazendinha-25d-app button:active:not(:disabled) {
       transform: translateY(2px);
@@ -175,10 +176,12 @@
       justify-content: center;
       cursor: pointer;
       user-select: none;
+      touch-action: manipulation;
       box-shadow: 0 5px 7px rgba(0,0,0,0.28);
-      transition: transform 0.1s, background 0.2s;
+      transition: transform 0.08s, background 0.15s;
     }
     #fazendinha-25d-app .canteiro:hover { transform: translateY(-2px); }
+    #fazendinha-25d-app .canteiro:active { transform: scale(0.97); }
     #fazendinha-25d-app .canteiro.regado {
       background: linear-gradient(180deg, #5a381b 0%, #3e2510 100%);
       border-color: #38bdf8;
@@ -590,7 +593,8 @@
     if (estado.curral.temVaca && !estado.curral.qtdVacas) estado.curral.qtdVacas = 1;
 
     let ferramenta = 'trigo';
-    let sincronizando = false;
+    let carregandoInicial = false;
+    let acaoCriticaEmAndamento = false;
     let ultimoX = window.innerWidth / 2;
     let ultimoY = window.innerHeight / 2;
 
@@ -647,13 +651,30 @@
       raiz.querySelector('.fz-mensagem').innerText = msg;
     }
 
-    async function chamarScript(payload) {
+    function enviarSegundoPlano(payload) {
+      if (!SCRIPT_URL || SCRIPT_URL.includes('COLE_AQUI')) return;
+      fetch(SCRIPT_URL, {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, jogador_id: JOGADOR_ID })
+      })
+        .then(r => r.json())
+        .then(dados => {
+          if (dados && dados.erro) {
+            avisar('⚠️ ' + dados.erro + ' — clique em Sincronizar.');
+          }
+        })
+        .catch(() => {
+          avisar('⚠️ Sem conexão agora — salvo localmente, clique em Sincronizar depois.');
+        });
+    }
+
+    async function chamarScriptCritico(payload) {
       if (!SCRIPT_URL || SCRIPT_URL.includes('COLE_AQUI')) {
         avisar('⚠️ Cole a URL do seu App da Web no SCRIPT_URL antes de sincronizar.');
         return null;
       }
-      if (sincronizando) return null;
-      sincronizando = true;
+      if (acaoCriticaEmAndamento) return null;
+      acaoCriticaEmAndamento = true;
       try {
         const resp = await fetch(SCRIPT_URL, {
           method: 'POST',
@@ -669,7 +690,7 @@
         avisar('❌ Falha de conexão com a Planilha Google.');
         return null;
       } finally {
-        sincronizando = false;
+        acaoCriticaEmAndamento = false;
       }
     }
 
@@ -705,18 +726,36 @@
     }
 
     async function sincronizarPlanilha(mostrarMsg = true) {
-      const dados = await chamarScript({ acao: 'carregar' });
-      if (dados) {
+      if (!SCRIPT_URL || SCRIPT_URL.includes('COLE_AQUI')) {
+        avisar('⚠️ Cole a URL do seu App da Web no SCRIPT_URL antes de sincronizar.');
+        return;
+      }
+      if (carregandoInicial) return;
+      carregandoInicial = true;
+      try {
+        const resp = await fetch(SCRIPT_URL, {
+          method: 'POST',
+          body: JSON.stringify({ acao: 'carregar', jogador_id: JOGADOR_ID })
+        });
+        const dados = await resp.json();
+        if (dados.erro) {
+          avisar('❌ ' + dados.erro);
+          return;
+        }
         aplicarDadosServidor(dados);
         if (mostrarMsg) avisar('✅ Sincronizado com a Fazenda DB (Planilha Google)!');
+      } catch (e) {
+        avisar('❌ Falha de conexão com a Planilha Google.');
+      } finally {
+        carregandoInicial = false;
       }
     }
 
     function selecionarFerramenta(nova) {
       ferramenta = nova;
       raiz.querySelectorAll('.fz-btn').forEach(b => b.classList.toggle('selecionado', b.dataset.ferramenta === nova));
-      if (nova === 'regarGratis') avisar('💧 Regar Grátis selecionado! Regue 1 vez por ciclo.');
-      else if (nova === 'regarPago') avisar(`⚡ Regar -1m ($${precos.acelerarMinuto}) selecionado! Clique na planta para tirar 1 minuto.`);
+      if (nova === 'regarGratis') avisar('💧 Regar Grátis selecionado! Toque na planta para regar na hora.');
+      else if (nova === 'regarPago') avisar(`⚡ Regar -1m ($${precos.acelerarMinuto}) selecionado! Toque na planta para tirar 1 minuto.`);
     }
 
     function atualizarEstagio(c) {
@@ -761,9 +800,9 @@
       </svg>`;
     }
 
-    async function colherTudo() {
+    function colherTudo() {
       const prontos = estado.canteiros
-        .map((c, idx) => (c.tipo && c.pronto && idx < 9 ? idx : -1))
+        .map((c, idx) => (c.tipo && c.pronto ? idx : -1))
         .filter(i => i >= 0);
 
       if (prontos.length === 0) {
@@ -771,15 +810,21 @@
         return;
       }
 
-      let ultimo = null;
-      for (const idx of prontos) {
-        const res = await chamarScript({ acao: 'colher', slot: idx });
-        if (res) ultimo = res;
-      }
-      if (ultimo) {
-        mostrarFlutuante(`+${prontos.length} Colhido(s)!`, '#4ade80');
-        avisar(`✅ Colheu ${prontos.length} planta(s) e salvou na planilha!`);
-        aplicarDadosServidor(ultimo);
+      let tevePlanilha = false;
+      prontos.forEach(idx => {
+        const c = estado.canteiros[idx];
+        estado.inventario[c.tipo] = (estado.inventario[c.tipo] || 0) + 1;
+        estado.canteiros[idx] = { tipo: null, tempoRestante: 0, regado: false, pronto: false, estagio: 1 };
+        if (idx < 9) tevePlanilha = true;
+      });
+
+      mostrarFlutuante(`+${prontos.length} Colhido(s)!`, '#4ade80');
+      avisar(`⚡ Colheu ${prontos.length} planta(s) na hora! Salvando na planilha...`);
+      salvarLocal();
+      renderizar();
+
+      if (tevePlanilha) {
+        enviarSegundoPlano({ acao: 'colher_tudo' });
       }
     }
 
@@ -796,25 +841,19 @@
       }
     }
 
-    async function clicarCanteiro(idx) {
+    function clicarCanteiro(idx) {
       const c = estado.canteiros[idx];
       if (!c) return;
 
       if (c.pronto) {
-        if (idx < 9) {
-          const res = await chamarScript({ acao: 'colher', slot: idx });
-          if (res) {
-            mostrarFlutuante(`+1 ${configPlantas[c.tipo].pronto}`, '#4ade80');
-            avisar(`✅ Colheu 1x ${configPlantas[c.tipo].nome}!`);
-            aplicarDadosServidor(res);
-          }
-        } else {
-          estado.inventario[c.tipo] = (estado.inventario[c.tipo] || 0) + 1;
-          estado.canteiros[idx] = { tipo: null, tempoRestante: 0, regado: false, pronto: false, estagio: 1 };
-          mostrarFlutuante(`+1 ${configPlantas[c.tipo].pronto}`, '#4ade80');
-          salvarLocal();
-          renderizar();
-        }
+        const tipoColhido = c.tipo;
+        estado.inventario[tipoColhido] = (estado.inventario[tipoColhido] || 0) + 1;
+        estado.canteiros[idx] = { tipo: null, tempoRestante: 0, regado: false, pronto: false, estagio: 1 };
+        mostrarFlutuante(`+1 ${configPlantas[tipoColhido].pronto}`, '#4ade80');
+        avisar(`⚡ Colheu 1x ${configPlantas[tipoColhido].nome}!`);
+        salvarLocal();
+        renderizar();
+        if (idx < 9) enviarSegundoPlano({ acao: 'colher', slot: idx });
         return;
       }
 
@@ -835,7 +874,7 @@
             atualizarEstagio(c);
           }
           mostrarFlutuante('💧 Grátis!', '#38bdf8');
-          avisar('Planta regada grátis!');
+          avisar('⚡ Planta regada grátis!');
           salvarLocal();
           renderizarHorta();
         }
@@ -848,8 +887,8 @@
           estado.moedas -= precos.acelerarMinuto;
           c.tempoRestante -= 60;
           mostrarFlutuante(`-$${precos.acelerarMinuto} (-1m)`, '#38bdf8');
-          if (c.tempoRestante <= 0) { c.tempoRestante = 0; c.pronto = true; avisar('Planta pronta!'); }
-          else { atualizarEstagio(c); avisar('Tirou 1 minuto!'); }
+          if (c.tempoRestante <= 0) { c.tempoRestante = 0; c.pronto = true; avisar('⚡ Planta pronta!'); }
+          else { atualizarEstagio(c); avisar('⚡ Tirou 1 minuto!'); }
           salvarLocal();
           renderizar();
         }
@@ -859,20 +898,14 @@
       if (!c.tipo) {
         const info = configPlantas[ferramenta];
         if (!info) return;
-        if (idx < 9) {
-          const res = await chamarScript({ acao: 'plantar', slot: idx, semente: ferramenta });
-          if (res) {
-            mostrarFlutuante(`-$${info.custo}`, '#fca5a5');
-            avisar(`✅ Plantou ${info.nome}!`);
-            aplicarDadosServidor(res);
-          }
-        } else if (estado.moedas >= info.custo) {
+        if (estado.moedas >= info.custo) {
           estado.moedas -= info.custo;
           estado.canteiros[idx] = { tipo: ferramenta, tempoRestante: info.tempo, regado: false, pronto: false, estagio: 1 };
           mostrarFlutuante(`-$${info.custo}`, '#fca5a5');
-          avisar(`Plantou ${info.nome}!`);
+          avisar(`⚡ Plantou ${info.nome}!`);
           salvarLocal();
           renderizar();
+          if (idx < 9) enviarSegundoPlano({ acao: 'plantar', slot: idx, semente: ferramenta });
         } else {
           avisar('Moedas insuficientes!');
         }
@@ -945,38 +978,28 @@
         estado.reservas[b.dataset.item] = Math.min(20, (estado.reservas[b.dataset.item] || 0) + 1);
         salvarLocal(); renderizarInventario();
       });
-      box.querySelectorAll('.fz-vend-1').forEach(b => b.onclick = async () => {
+      box.querySelectorAll('.fz-vend-1').forEach(b => b.onclick = () => {
         const k = b.dataset.item;
         if (estado.inventario[k] >= 1) {
+          estado.inventario[k] -= 1;
+          estado.moedas += configItens[k].venda;
+          mostrarFlutuante(`+$${configItens[k].venda}`, '#fde047');
+          salvarLocal(); renderizar();
           if (['trigo', 'feno', 'milho', 'abobora'].includes(k)) {
-            const res = await chamarScript({ acao: 'vender', item: k });
-            if (res) {
-              mostrarFlutuante(`+$${configItens[k].venda}`, '#fde047');
-              aplicarDadosServidor(res);
-            }
-          } else {
-            estado.inventario[k] -= 1;
-            estado.moedas += configItens[k].venda;
-            mostrarFlutuante(`+$${configItens[k].venda}`, '#fde047');
-            salvarLocal(); renderizar();
+            enviarSegundoPlano({ acao: 'vender', item: k });
           }
         }
       });
-      box.querySelectorAll('.fz-vend-livre').forEach(b => b.onclick = async () => {
+      box.querySelectorAll('.fz-vend-livre').forEach(b => b.onclick = () => {
         const k = b.dataset.item;
         const q = Number(b.dataset.qtd);
         if (estado.inventario[k] >= q && q > 0) {
+          estado.inventario[k] -= q;
+          estado.moedas += configItens[k].venda * q;
+          mostrarFlutuante(`+$${configItens[k].venda * q}`, '#fde047');
+          salvarLocal(); renderizar();
           if (['trigo', 'feno', 'milho', 'abobora'].includes(k)) {
-            const res = await chamarScript({ acao: 'vender', item: k });
-            if (res) {
-              mostrarFlutuante(`+$${configItens[k].venda * q}`, '#fde047');
-              aplicarDadosServidor(res);
-            }
-          } else {
-            estado.inventario[k] -= q;
-            estado.moedas += configItens[k].venda * q;
-            mostrarFlutuante(`+$${configItens[k].venda * q}`, '#fde047');
-            salvarLocal(); renderizar();
+            enviarSegundoPlano({ acao: 'vender', item: k });
           }
         }
       });
@@ -1142,7 +1165,7 @@
     raiz.querySelector('.fz-sincronizar').onclick = () => sincronizarPlanilha(true);
 
     raiz.querySelector('.fz-converter').onclick = async () => {
-      const res = await chamarScript({ acao: 'converter' });
+      const res = await chamarScriptCritico({ acao: 'converter' });
       if (res) {
         mostrarFlutuante('💵 Convertido!', '#4ade80');
         avisar('✅ ' + res.msg);
@@ -1152,7 +1175,7 @@
 
     raiz.querySelector('.fz-sacar').onclick = async () => {
       const pix = raiz.querySelector('.fz-pix-input').value.trim();
-      const res = await chamarScript({ acao: 'sacar', chave_pix: pix });
+      const res = await chamarScriptCritico({ acao: 'sacar', chave_pix: pix });
       if (res) {
         raiz.querySelector('.fz-pix-input').value = '';
         mostrarFlutuante('💸 Saque Pedido!', '#4ade80');
